@@ -2,6 +2,8 @@
 
 A code review agent built with [Google ADK](https://google.github.io/adk-docs/) (Agent Development Kit) for Java. It uses Gemini to analyze code for security, performance, style, and maintainability.
 
+> Google Cloud credits are provided for this project. #AgenticArchitect #GoogleAntigravity
+
 ## Features
 
 - **Security scanning** — SQL injection, XSS, hard-coded secrets, etc. (Java, Python, JavaScript/TypeScript)
