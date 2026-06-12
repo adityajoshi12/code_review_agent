@@ -47,7 +47,7 @@ Run the app with the ADK dev server (e.g. via your IDE or the `google-adk-dev` e
 export GOOGLE_API_KEY="your-api-key"
 mvn compile exec:java \                                                             
     -Dexec.mainClass="com.google.adk.web.AdkWebServer" \
-    -Dexec.args="--adk.agents.source-dir=target --server.port=8000"
+    -Dexec.args="--adk.agents.source-dir=target --server.port=8000 --spring.mvc.async.request-timeout=600000"
 ```
 ## Project layout
 

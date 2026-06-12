@@ -1,5 +1,7 @@
 package online.adityajoshi.code_review_agent;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.CallbackContext;
 import com.google.adk.agents.LlmAgent;
@@ -10,12 +12,23 @@ import com.google.adk.tools.FunctionTool;
 import com.google.genai.types.Blob;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
+import com.puppycrawl.tools.checkstyle.Checker;
+import com.puppycrawl.tools.checkstyle.ConfigurationLoader;
+import com.puppycrawl.tools.checkstyle.PropertiesExpander;
+import com.puppycrawl.tools.checkstyle.api.AuditEvent;
+import com.puppycrawl.tools.checkstyle.api.AuditListener;
+import com.puppycrawl.tools.checkstyle.api.Configuration;
+import com.puppycrawl.tools.checkstyle.api.SeverityLevel;
+import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import java.util.stream.Collectors;
 
 /**
  *
@@ -77,6 +90,14 @@ public class CodeReviewAgent {
         return content.toBuilder().parts(fixedParts).build();
     }
 
+    private static String getModelFromEnv() {
+        String envModel = System.getenv("GEMINI_MODEL");
+        if (envModel != null && !envModel.trim().isEmpty()) {
+            return envModel.trim();
+        }
+        return "gemini-2.5-flash";
+    }
+
     private static BaseAgent initAgent() {
         return LlmAgent.builder()
                 .name("code-review-agent")
@@ -102,10 +123,14 @@ public class CodeReviewAgent {
                                 - Provide clear explanation with line numbers
                                 - Suggest specific improvements with code examples
                                 
+                                AUTO-FIX CONSTRAINTS:
+                                If you want to fix an issue found in the code, you MUST FIRST ask the user for confirmation and obtain their explicit approval (e.g. 'I can fix the SQL injection on line 12. Should I apply this fix?').
+                                ONLY call the `applyCodeFix` tool if the user replies approvingly (e.g. 'Yes', 'Go ahead', 'Fix it'). Never auto-fix code silently.
+                                
                                 Be constructive and educational. Prioritize critical and high severity issues.
                                 Always use available tools to perform thorough analysis before providing recommendations.
                                 """)
-                .model("gemini-2.5-flash")
+                .model(getModelFromEnv())
                 .tools(
                         FunctionTool.create(CodeReviewAgent.class, "runSecurityScan"),
                         FunctionTool.create(CodeReviewAgent.class, "analyzeCodeComplexity"),
@@ -113,7 +138,10 @@ public class CodeReviewAgent {
                         FunctionTool.create(CodeReviewAgent.class, "analyzeTestCoverage"),
                         FunctionTool.create(CodeReviewAgent.class, "checkDependencyVulnerabilities"),
                         FunctionTool.create(CodeReviewAgent.class, "detectCodeSmells"),
-                        FunctionTool.create(CodeReviewAgent.class, "analyzePerformancePatterns"))
+                        FunctionTool.create(CodeReviewAgent.class, "analyzePerformancePatterns"),
+                        FunctionTool.create(CodeReviewAgent.class, "scanDirectory"),
+                        FunctionTool.create(CodeReviewAgent.class, "applyCodeFix"),
+                        FunctionTool.create(CodeReviewAgent.class, "getFileContent"))
                 .beforeModelCallbackSync(CodeReviewAgent::fixFileMimeTypesBeforeModel)
                 .build();
     }
@@ -363,6 +391,222 @@ public class CodeReviewAgent {
         }
     }
 
+    /**
+     * Perform comprehensive directory scanning
+     */
+    @Schema(description = "Scan a whole directory and analyze all source code and dependencies")
+    public static DirectoryScanResult scanDirectory(
+            @Schema(description = "Path to the directory to scan") String directoryPath,
+            @Schema(description = "Invocation context for the function") String contextJson) {
+        try {
+            Path rootPath = Paths.get(directoryPath);
+            if (!Files.exists(rootPath) || !Files.isDirectory(rootPath)) {
+                return new DirectoryScanResult("error", 0, 0, 0, 0, 0,
+                        Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                        Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                        "Directory does not exist or is not a directory: " + directoryPath);
+            }
+
+            List<String> scannedFiles = new ArrayList<>();
+            List<SecurityFinding> securityFindings = new ArrayList<>();
+            List<StyleViolation> styleViolations = new ArrayList<>();
+            List<CodeSmell> codeSmells = new ArrayList<>();
+            List<PerformanceIssue> performanceIssues = new ArrayList<>();
+            List<Vulnerability> dependencyVulnerabilities = new ArrayList<>();
+
+            // Find all files in the directory
+            List<Path> allFiles;
+            try (Stream<Path> walk = Files.walk(rootPath)) {
+                allFiles = walk.filter(Files::isRegularFile).collect(Collectors.toList());
+            }
+
+            for (Path path : allFiles) {
+                String pathStr = path.toString();
+                String fileName = path.getFileName().toString();
+
+                // Skip non-project/generated files and common large directories
+                if (pathStr.contains("/.git/") || pathStr.contains("/.idea/") || pathStr.contains("/target/") ||
+                    pathStr.contains("/node_modules/") || pathStr.contains("/venv/") || pathStr.contains("/.venv/")) {
+                    continue;
+                }
+
+                // Check dependency files
+                if ("pom.xml".equals(fileName) || "requirements.txt".equals(fileName) || "package.json".equals(fileName)) {
+                    scannedFiles.add(pathStr);
+                    try {
+                        List<Vulnerability> vulns = new ArrayList<>();
+                        if ("pom.xml".equals(fileName)) {
+                            vulns = runOWASPDependencyCheck(pathStr);
+                        } else if ("requirements.txt".equals(fileName)) {
+                            vulns = runPipAudit(pathStr);
+                        } else if ("package.json".equals(fileName)) {
+                            vulns = runNpmAudit(pathStr);
+                        }
+                        dependencyVulnerabilities.addAll(vulns);
+                    } catch (Exception e) {
+                        // ignore/log
+                    }
+                    continue;
+                }
+
+                // Map extension to language
+                String language = null;
+                if (fileName.endsWith(".java")) {
+                    language = "java";
+                } else if (fileName.endsWith(".py")) {
+                    language = "python";
+                } else if (fileName.endsWith(".js") || fileName.endsWith(".jsx")) {
+                    language = "javascript";
+                } else if (fileName.endsWith(".ts") || fileName.endsWith(".tsx")) {
+                    language = "typescript";
+                }
+
+                if (language != null) {
+                    scannedFiles.add(pathStr);
+                    try {
+                        String content = Files.readString(path);
+                        String[] lines = content.split("\n");
+
+                        // 1. Security Scan
+                        if ("java".equalsIgnoreCase(language)) {
+                            securityFindings.addAll(scanJavaSecurity(content, pathStr));
+                        } else if ("python".equalsIgnoreCase(language)) {
+                            securityFindings.addAll(scanPythonSecurity(content, pathStr));
+                            securityFindings.addAll(runBandit(pathStr));
+                        } else if ("javascript".equalsIgnoreCase(language) || "typescript".equalsIgnoreCase(language)) {
+                            securityFindings.addAll(scanJavaScriptSecurity(content, pathStr));
+                        }
+
+                        // 2. Style Violations
+                        if ("java".equalsIgnoreCase(language)) {
+                            styleViolations.addAll(runCheckstyle(pathStr));
+                        } else if ("python".equalsIgnoreCase(language)) {
+                            styleViolations.addAll(runFlake8(pathStr));
+                        }
+
+                        // 3. Code Smells
+                        codeSmells.addAll(detectLongMethods(lines, language));
+                        codeSmells.addAll(detectMagicNumbers(lines));
+                        codeSmells.addAll(detectTodoComments(lines));
+                        codeSmells.addAll(detectDebugStatements(lines, language));
+                        codeSmells.addAll(detectCommentedCode(lines, language));
+
+                        // 4. Performance Issues
+                        if ("java".equalsIgnoreCase(language)) {
+                            performanceIssues.addAll(analyzeJavaPerformance(lines));
+                        } else if ("python".equalsIgnoreCase(language)) {
+                            performanceIssues.addAll(analyzePythonPerformance(lines));
+                        }
+
+                        if (content.contains("for") && content.split("for").length > 2) {
+                            Pattern nestedLoop = Pattern.compile("for.*\\{[^}]*for", Pattern.DOTALL);
+                            if (nestedLoop.matcher(content).find()) {
+                                performanceIssues.add(new PerformanceIssue(0,
+                                        "Nested loops detected in " + fileName + " - consider algorithmic optimization",
+                                        "HIGH", "Review algorithm for better time complexity"));
+                            }
+                        }
+                    } catch (Exception e) {
+                        // ignore/log file specific errors and continue
+                    }
+                }
+            }
+
+            return new DirectoryScanResult("success", scannedFiles.size(),
+                    securityFindings.size(), styleViolations.size(),
+                    codeSmells.size(), performanceIssues.size(),
+                    scannedFiles, securityFindings, styleViolations,
+                    codeSmells, performanceIssues, dependencyVulnerabilities,
+                    "Directory scan completed successfully.");
+        } catch (Exception e) {
+            return new DirectoryScanResult("error", 0, 0, 0, 0, 0,
+                    Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                    Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                    e.getMessage());
+        }
+    }
+
+    /**
+     * Apply a code fix to a specific file at a specific line.
+     */
+    @Schema(description = "Apply a code fix to a specific file at a specific line. ALWAYS ask the user for confirmation before calling this tool.")
+    public static CodeFixResult applyCodeFix(
+            @Schema(description = "Path to the file to modify") String filePath,
+            @Schema(description = "Line number where the fix should be applied (1-indexed)") int line,
+            @Schema(description = "The exact original content to replace") String originalContent,
+            @Schema(description = "The new content to replace it with") String fixedContent,
+            @Schema(description = "Invocation context for the function") String contextJson) {
+        try {
+            Path path = Paths.get(filePath);
+            if (!Files.exists(path)) {
+                return new CodeFixResult("error", filePath, line, "File not found: " + filePath);
+            }
+
+            List<String> fileLines = Files.readAllLines(path);
+            if (line < 1 || line > fileLines.size()) {
+                return new CodeFixResult("error", filePath, line, "Line number out of bounds: " + line + " (File has " + fileLines.size() + " lines)");
+            }
+
+            String currentLineContent = fileLines.get(line - 1);
+            if (!currentLineContent.trim().contains(originalContent.trim())) {
+                return new CodeFixResult("error", filePath, line,
+                        "Safety check failed: Current content on line " + line + " ('" + currentLineContent.trim() +
+                        "') does not contain expected original content ('" + originalContent.trim() + "')");
+            }
+
+            String newLineContent;
+            if (currentLineContent.trim().equals(originalContent.trim())) {
+                String indent = currentLineContent.substring(0, currentLineContent.indexOf(currentLineContent.trim()));
+                newLineContent = indent + fixedContent.trim();
+            } else {
+                newLineContent = currentLineContent.replace(originalContent, fixedContent);
+            }
+
+            fileLines.set(line - 1, newLineContent);
+            Files.write(path, fileLines);
+
+            return new CodeFixResult("success", filePath, line, "Successfully applied fix: " + fixedContent.trim());
+        } catch (Exception e) {
+            return new CodeFixResult("error", filePath, line, "Error applying fix: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Read the contents of a file.
+     */
+    @Schema(description = "Read the contents of a file. You can specify startLine and endLine to read a specific snippet (1-indexed).")
+    public static FileContentResult getFileContent(
+            @Schema(description = "Path to the file to read") String filePath,
+            @Schema(description = "Start line number to read (optional, defaults to 1)") Integer startLine,
+            @Schema(description = "End line number to read (optional, defaults to reading the whole file)") Integer endLine,
+            @Schema(description = "Invocation context for the function") String contextJson) {
+        try {
+            Path path = Paths.get(filePath);
+            if (!Files.exists(path)) {
+                return new FileContentResult("error", null, "File not found: " + filePath);
+            }
+
+            List<String> fileLines = Files.readAllLines(path);
+            int start = (startLine != null) ? startLine : 1;
+            int end = (endLine != null) ? endLine : fileLines.size();
+
+            if (start < 1) start = 1;
+            if (end > fileLines.size()) end = fileLines.size();
+            if (start > end) {
+                return new FileContentResult("error", null, "Start line (" + start + ") cannot be greater than end line (" + end + ").");
+            }
+
+            StringBuilder sb = new StringBuilder();
+            for (int i = start - 1; i < end; i++) {
+                sb.append(i + 1).append(": ").append(fileLines.get(i)).append("\n");
+            }
+
+            return new FileContentResult("success", sb.toString(), "Successfully read lines " + start + " to " + end);
+        } catch (Exception e) {
+            return new FileContentResult("error", null, "Error reading file: " + e.getMessage());
+        }
+    }
+
     // ============================================================================
     // HELPER METHODS - SECURITY SCANNING
     // ============================================================================
@@ -503,23 +747,67 @@ public class CodeReviewAgent {
     }
 
     private static List<SecurityFinding> runSpotBugs(String filePath) {
-        // Implementation would run SpotBugs tool
+        // SpotBugs relies on bytecode analysis and does not currently support JDK 26 (major version 70).
+        // Fallback is handled by regex-based scanJavaSecurity().
         return new ArrayList<>();
     }
 
     private static List<SecurityFinding> runBandit(String filePath) {
+        List<SecurityFinding> findings = new ArrayList<>();
         try {
-            Process process =
-                    new ProcessBuilder("bandit", "-f", "json", filePath).redirectErrorStream(true).start();
+            String home = System.getProperty("user.home");
+            String[] cmdOptions = {
+                "bandit",
+                home + "/Library/Python/3.9/bin/bandit",
+                home + "/Library/Python/3.8/bin/bandit",
+                home + "/Library/Python/3.10/bin/bandit",
+                home + "/Library/Python/3.11/bin/bandit",
+                home + "/Library/Python/3.12/bin/bandit"
+            };
 
-            if (process.waitFor(30, TimeUnit.SECONDS)) {
-                // Parse JSON output
-                // Implementation would parse Bandit JSON output
+            String executable = "bandit";
+            boolean found = false;
+            for (String cmd : cmdOptions) {
+                try {
+                    Process p = new ProcessBuilder(cmd, "--version").start();
+                    if (p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0) {
+                        executable = cmd;
+                        found = true;
+                        break;
+                    }
+                } catch (Exception e) {}
+            }
+
+            List<String> command = new ArrayList<>();
+            if (found) {
+                command.add(executable);
+            } else {
+                command.addAll(Arrays.asList("python3", "-m", "bandit"));
+            }
+            command.addAll(Arrays.asList("-f", "json", filePath));
+
+            String output = runCommandWithTimeout(command, null, 30, TimeUnit.SECONDS);
+            if (!output.isEmpty()) {
+                ObjectMapper mapper = new ObjectMapper();
+                JsonNode root = mapper.readTree(output);
+
+                JsonNode results = root.path("results");
+                if (results.isArray()) {
+                    for (JsonNode res : results) {
+                        String testId = res.path("test_id").asText();
+                        String severity = res.path("issue_severity").asText("MEDIUM").toUpperCase();
+                        int line = res.path("line_number").asInt();
+                        String desc = res.path("issue_text").asText();
+                        String recommendation = "Review bandit rule " + testId + " to mitigate this vulnerability.";
+
+                        findings.add(new SecurityFinding(testId, severity, line, desc, recommendation));
+                    }
+                }
             }
         } catch (Exception e) {
-            // Tool not available
+            // Bandit run failed
         }
-        return new ArrayList<>();
+        return findings;
     }
 
     // ============================================================================
@@ -772,13 +1060,125 @@ public class CodeReviewAgent {
     // ============================================================================
 
     private static List<StyleViolation> runCheckstyle(String filePath) {
-        // Implementation would run Checkstyle
-        return new ArrayList<>();
+        List<StyleViolation> violations = new ArrayList<>();
+        Checker checker = new Checker();
+        try {
+            checker.setModuleClassLoader(Checker.class.getClassLoader());
+
+            // Try to load google_checks.xml from classpath (bundled with checkstyle jar)
+            java.net.URL configUrl = Checker.class.getResource("/google_checks.xml");
+            if (configUrl == null) {
+                configUrl = Checker.class.getResource("/sun_checks.xml");
+            }
+            if (configUrl == null) {
+                return violations;
+            }
+
+            Configuration config = ConfigurationLoader.loadConfiguration(
+                configUrl.toString(),
+                new PropertiesExpander(System.getProperties())
+            );
+
+            checker.configure(config);
+
+            checker.addListener(new AuditListener() {
+                @Override
+                public void auditStarted(AuditEvent event) {}
+                @Override
+                public void auditFinished(AuditEvent event) {}
+                @Override
+                public void fileStarted(AuditEvent event) {}
+                @Override
+                public void fileFinished(AuditEvent event) {}
+                @Override
+                public void addError(AuditEvent event) {
+                    String msg = event.getMessage();
+                    int line = event.getLine();
+                    String severity = "MEDIUM";
+                    if (event.getSeverityLevel() == SeverityLevel.ERROR) {
+                        severity = "HIGH";
+                    } else if (event.getSeverityLevel() == SeverityLevel.INFO) {
+                        severity = "INFO";
+                    }
+                    String source = event.getSourceName();
+                    if (source != null && source.contains(".")) {
+                        source = source.substring(source.lastIndexOf('.') + 1);
+                    }
+                    violations.add(new StyleViolation(line, source, msg, severity));
+                }
+                @Override
+                public void addException(AuditEvent event, Throwable throwable) {}
+            });
+
+            List<File> files = Collections.singletonList(new File(filePath));
+            checker.process(files);
+        } catch (Exception e) {
+            // Checkstyle run failed
+        } finally {
+            checker.destroy();
+        }
+        return violations;
     }
 
     private static List<StyleViolation> runFlake8(String filePath) {
-        // Implementation would run Flake8
-        return new ArrayList<>();
+        List<StyleViolation> violations = new ArrayList<>();
+        try {
+            String home = System.getProperty("user.home");
+            String[] cmdOptions = {
+                "flake8",
+                home + "/Library/Python/3.9/bin/flake8",
+                home + "/Library/Python/3.8/bin/flake8",
+                home + "/Library/Python/3.10/bin/flake8",
+                home + "/Library/Python/3.11/bin/flake8",
+                home + "/Library/Python/3.12/bin/flake8",
+            };
+
+            String executable = "flake8";
+            boolean found = false;
+            for (String cmd : cmdOptions) {
+                try {
+                    Process p = new ProcessBuilder(cmd, "--version").start();
+                    if (p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0) {
+                        executable = cmd;
+                        found = true;
+                        break;
+                    }
+                } catch (Exception e) {}
+            }
+
+            List<String> command = new ArrayList<>();
+            if (found) {
+                command.add(executable);
+            } else {
+                command.addAll(Arrays.asList("python3", "-m", "flake8"));
+            }
+            command.add("--format=%(row)d::%(code)s::%(text)s");
+            command.add(filePath);
+
+            String output = runCommandWithTimeout(command, null, 10, TimeUnit.SECONDS);
+            if (!output.isEmpty()) {
+                String[] lines = output.split("\n");
+                for (String lineContent : lines) {
+                    lineContent = lineContent.trim();
+                    if (lineContent.isEmpty()) continue;
+                    String[] parts = lineContent.split("::", 3);
+                    if (parts.length >= 3) {
+                        try {
+                            int line = Integer.parseInt(parts[0]);
+                            String code = parts[1];
+                            String message = parts[2];
+                            String severity = code.startsWith("E9") || code.startsWith("F") ? "HIGH" : "MEDIUM";
+                            violations.add(new StyleViolation(line, code, message, severity));
+                        } catch (NumberFormatException e) {
+                            // Ignored
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            // Flake8 run failed
+        }
+        return violations;
     }
 
     private static CoverageResult runJaCoCo(String filePath) {
@@ -787,18 +1187,146 @@ public class CodeReviewAgent {
     }
 
     private static List<Vulnerability> runOWASPDependencyCheck(String filePath) {
-        // Implementation would run OWASP Dependency Check
-        return new ArrayList<>();
+        List<Vulnerability> vulnerabilities = new ArrayList<>();
+        try {
+            List<String> command = Arrays.asList("mvn", "org.owasp:dependency-check-maven:check", "-Dformat=JSON");
+            runCommandWithTimeout(command, new File(filePath).getParentFile(), 2, TimeUnit.MINUTES);
+
+            File reportFile = new File(new File(filePath).getParent(), "target/dependency-check-report.json");
+            if (reportFile.exists()) {
+                ObjectMapper mapper = new ObjectMapper();
+                JsonNode root = mapper.readTree(reportFile);
+                JsonNode dependencies = root.path("dependencies");
+                if (dependencies.isArray()) {
+                    for (JsonNode dep : dependencies) {
+                        JsonNode vulns = dep.path("vulnerabilities");
+                        if (vulns.isArray() && vulns.size() > 0) {
+                            List<String> details = new ArrayList<>();
+                            String highestSeverity = "LOW";
+                            for (JsonNode vuln : vulns) {
+                                String cve = vuln.path("name").asText();
+                                String desc = vuln.path("description").asText();
+                                String cvssSeverity = vuln.path("severity").asText("MEDIUM").toUpperCase();
+                                if ("CRITICAL".equals(cvssSeverity)) {
+                                    highestSeverity = "CRITICAL";
+                                } else if ("HIGH".equals(cvssSeverity) && !"CRITICAL".equals(highestSeverity)) {
+                                    highestSeverity = "HIGH";
+                                } else if ("MEDIUM".equals(cvssSeverity) && !"CRITICAL".equals(highestSeverity) && !"HIGH".equals(highestSeverity)) {
+                                    highestSeverity = "MEDIUM";
+                                }
+                                details.add(cve + ": " + desc);
+                            }
+                            vulnerabilities.add(new Vulnerability(details, highestSeverity));
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            // OWASP Dependency Check run failed
+        }
+        return vulnerabilities;
     }
 
     private static List<Vulnerability> runPipAudit(String filePath) {
-        // Implementation would run pip-audit
-        return new ArrayList<>();
+        List<Vulnerability> vulnerabilities = new ArrayList<>();
+        try {
+            String home = System.getProperty("user.home");
+            String[] cmdOptions = {
+                "pip-audit",
+                home + "/Library/Python/3.9/bin/pip-audit",
+                home + "/Library/Python/3.8/bin/pip-audit",
+                home + "/Library/Python/3.10/bin/pip-audit",
+                home + "/Library/Python/3.11/bin/pip-audit",
+                home + "/Library/Python/3.12/bin/pip-audit"
+            };
+
+            String executable = "pip-audit";
+            boolean found = false;
+            for (String cmd : cmdOptions) {
+                try {
+                    Process p = new ProcessBuilder(cmd, "--version").start();
+                    if (p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0) {
+                        executable = cmd;
+                        found = true;
+                        break;
+                    }
+                } catch (Exception e) {}
+            }
+
+            List<String> command = new ArrayList<>();
+            if (found) {
+                command.add(executable);
+            } else {
+                command.addAll(Arrays.asList("python3", "-m", "pip_audit"));
+            }
+            command.addAll(Arrays.asList("-r", filePath, "-f", "json"));
+
+            String output = runCommandWithTimeout(command, null, 30, TimeUnit.SECONDS);
+            if (!output.isEmpty()) {
+                ObjectMapper mapper = new ObjectMapper();
+                JsonNode root = mapper.readTree(output);
+                JsonNode dependencies = root.path("dependencies");
+                if (dependencies.isArray()) {
+                    for (JsonNode dep : dependencies) {
+                        JsonNode vulns = dep.path("vulns");
+                        if (vulns.isArray() && vulns.size() > 0) {
+                            List<String> details = new ArrayList<>();
+                            for (JsonNode vuln : vulns) {
+                                String id = vuln.path("id").asText();
+                                String desc = vuln.path("description").asText();
+                                details.add(id + " (in " + dep.path("name").asText() + "): " + desc);
+                            }
+                            vulnerabilities.add(new Vulnerability(details, "HIGH"));
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            // pip-audit run failed
+        }
+        return vulnerabilities;
     }
 
     private static List<Vulnerability> runNpmAudit(String filePath) {
-        // Implementation would run npm audit
-        return new ArrayList<>();
+        List<Vulnerability> vulnerabilities = new ArrayList<>();
+        try {
+            File file = new File(filePath);
+            List<String> command = Arrays.asList("npm", "audit", "--json");
+            String output = runCommandWithTimeout(command, file.getParentFile(), 30, TimeUnit.SECONDS);
+            if (!output.isEmpty()) {
+                ObjectMapper mapper = new ObjectMapper();
+                JsonNode root = mapper.readTree(output);
+                JsonNode vulns = root.path("vulnerabilities");
+                if (vulns.isObject()) {
+                    Iterator<Map.Entry<String, JsonNode>> fields = vulns.fields();
+                    while (fields.hasNext()) {
+                        Map.Entry<String, JsonNode> field = fields.next();
+                        String pkgName = field.getKey();
+                        JsonNode pkgNode = field.getValue();
+                        String severity = pkgNode.path("severity").asText("HIGH").toUpperCase();
+
+                        List<String> details = new ArrayList<>();
+                        JsonNode via = pkgNode.path("via");
+                        if (via.isArray()) {
+                            for (JsonNode advisory : via) {
+                                if (advisory.isObject()) {
+                                    String title = advisory.path("title").asText();
+                                    String url = advisory.path("url").asText();
+                                    details.add(pkgName + ": " + title + " (" + url + ")");
+                                }
+                            }
+                        }
+                        if (details.isEmpty()) {
+                            details.add("Vulnerable dependency in package: " + pkgName);
+                        }
+                        vulnerabilities.add(new Vulnerability(details, severity));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            // npm audit run failed
+        }
+        return vulnerabilities;
     }
 
     // ============================================================================
@@ -813,6 +1341,33 @@ public class CodeReviewAgent {
             index += pattern.length();
         }
         return count;
+    }
+
+    private static String runCommandWithTimeout(List<String> command, File workingDir, long timeout, TimeUnit unit) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            if (workingDir != null) {
+                pb.directory(workingDir);
+            }
+            pb.redirectErrorStream(true);
+            Process process = pb.start();
+
+            StringBuilder output = new StringBuilder();
+            try (Scanner scanner = new Scanner(process.getInputStream(), "UTF-8")) {
+                while (scanner.hasNextLine()) {
+                    output.append(scanner.nextLine()).append("\n");
+                }
+            }
+
+            boolean finished = process.waitFor(timeout, unit);
+            if (!finished) {
+                process.destroyForcibly();
+                return "";
+            }
+            return output.toString();
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static boolean isMethodDeclaration(String line, String language) {
